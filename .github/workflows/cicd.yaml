@@ -1,0 +1,67 @@
+name: Flight Booking CI-CD
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - run: python -m compileall -q api_ingestion.py spark_transformation_job.py airflow_job.py
+      - name: Offline ingestion tests (no source copy or credentials)
+        run: |
+          python api_ingestion.py --self-test
+          python -m json.tool variables/dev/variables.json >/dev/null
+          python -m json.tool variables/prod/variables.json >/dev/null
+  deploy:
+    needs: test
+    if: github.event_name != 'pull_request' && vars.DEPLOY_ENABLED == 'true' && (github.ref_name == 'dev' || github.ref_name == 'main')
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref_name == 'main' && 'prod' || 'dev' }}
+    concurrency:
+      group: flight-deploy-${{ github.ref_name }}
+      cancel-in-progress: false
+    env:
+      TARGET_ENV: ${{ github.ref_name == 'main' && 'prod' || 'dev' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Authenticate with Workload Identity Federation
+        if: vars.WIF_PROVIDER != ''
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.DEPLOY_SERVICE_ACCOUNT }}
+      - name: Authenticate with service account key (only if allowed)
+        if: vars.WIF_PROVIDER == ''
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Deploy Airflow and Spark
+        shell: bash
+        run: |
+          set -euo pipefail
+          CFG="variables/$TARGET_ENV/variables.json"
+          PROJECT=$(jq -r .bq_project "$CFG")
+          BUCKET=$(jq -r .gcs_bucket "$CFG")
+          REGION=$(jq -r .bq_location "$CFG")
+          COMPOSER="airflow-$TARGET_ENV"
+          gcloud config set project "$PROJECT"
+          gcloud storage cp spark_transformation_job.py "gs://$BUCKET/spark-job-$TARGET_ENV/spark_transformation_job.py"
+          DAG_PREFIX=$(gcloud composer environments describe "$COMPOSER" --location "$REGION" --format='value(config.dagGcsPrefix)')
+          DAG_PREFIX=${DAG_PREFIX%/}
+          BASE=${DAG_PREFIX%/dags}
+          gcloud storage cp "$CFG" "$BASE/data/$TARGET_ENV/flight-variables.json"
+          gcloud composer environments run "$COMPOSER" --location "$REGION" variables import -- "/home/airflow/gcs/data/$TARGET_ENV/flight-variables.json"
+          gcloud storage cp api_ingestion.py "$DAG_PREFIX/api_ingestion.py"
+          gcloud storage cp airflow_job.py "$DAG_PREFIX/airflow_job.py"

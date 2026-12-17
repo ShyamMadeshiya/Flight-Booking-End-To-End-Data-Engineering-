@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+*.key
+*credentials*.json
+gha-creds-*.json
+flight_booking.csv
