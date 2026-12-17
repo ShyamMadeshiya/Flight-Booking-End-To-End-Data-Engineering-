@@ -1,12 +1,12 @@
 {
   "env": "dev",
-  "gcs_bucket": "YOUR_PROJECT_ID-dev",
-  "bq_project": "YOUR_PROJECT_ID",
+  "gcs_bucket": "project-d749ade6-fc7a-4a34-8d9-dev",
+  "bq_project": "project-d749ade6-fc7a-4a34-8d9",
   "bq_dataset": "flight_data_dev",
   "bq_location": "us-central1",
   "source_repo": "ShyamMadeshiya/ShyamMadeshiya",
-  "dataproc_service_account": "flight-dataproc-dev@YOUR_PROJECT_ID.iam.gserviceaccount.com",
-  "subnetwork_uri": "projects/YOUR_PROJECT_ID/regions/us-central1/subnetworks/default",
+  "dataproc_service_account": "flight-dataproc-dev@project-d749ade6-fc7a-4a34-8d9.iam.gserviceaccount.com",
+  "subnetwork_uri": "projects/project-d749ade6-fc7a-4a34-8d9/regions/us-central1/subnetworks/default",
   "dataproc_runtime": "2.3",
   "source_ref": "main",
   "source_tag": ""

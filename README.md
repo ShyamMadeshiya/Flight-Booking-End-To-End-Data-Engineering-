@@ -1,181 +1,294 @@
-# Flight Booking Data Engineering — GCP
+# ✈️ Flight Booking Data Engineering Pipeline (GCP)
 
-A small incremental batch pipeline based on the original Flight Booking architecture. Two processing scripts, one DAG, one CI/CD workflow. No custom API server, Cloud Run, Docker or separate transformation SQL files.
+![Python](https://img.shields.io/badge/Python-3.11-3776AB?style=for-the-badge&logo=python&logoColor=white)
+![Google Cloud](https://img.shields.io/badge/Google_Cloud-4285F4?style=for-the-badge&logo=google-cloud&logoColor=white)
+![Cloud Composer](https://img.shields.io/badge/Cloud_Composer-Airflow_2.x-017CEE?style=for-the-badge&logo=apache-airflow&logoColor=white)
+![Dataproc Serverless](https://img.shields.io/badge/Dataproc_Serverless-PySpark-E25A1C?style=for-the-badge&logo=apache-spark&logoColor=white)
+![BigQuery](https://img.shields.io/badge/BigQuery-Data_Warehouse-669DF6?style=for-the-badge&logo=google-bigquery&logoColor=white)
+![GitHub Actions](https://img.shields.io/badge/GitHub_Actions-CI%2FCD-2088FF?style=for-the-badge&logo=github-actions&logoColor=white)
+
+An end-to-end incremental batch data engineering pipeline built on **Google Cloud Platform (GCP)**. The pipeline fetches flight booking data from a GitHub repository using the **GitHub REST API**, saves raw batches in **Google Cloud Storage (Bronze)**, cleans and validates the data using **Dataproc Serverless (PySpark)**, loads deduplicated records and summary tables into **BigQuery (Silver and Gold)**, and automates scheduling and deployment with **Cloud Composer (Airflow)** and **GitHub Actions**.
+
+---
+
+## Table of Contents
+
+- [Project Overview](#project-overview)
+- [Architecture](#architecture)
+- [Tech Stack](#tech-stack)
+- [Repository Structure](#repository-structure)
+- [How the Pipeline Works](#how-the-pipeline-works)
+- [Data Quality Checks](#data-quality-checks)
+- [BigQuery Tables and Views](#bigquery-tables-and-views)
+- [Environment Setup (DEV and PROD)](#environment-setup-dev-and-prod)
+- [How to Run Locally](#how-to-run-locally)
+- [Pipeline Validation](#pipeline-validation)
+- [Analytical Queries](#analytical-queries)
+- [CI/CD Automation](#cicd-automation)
+- [Key Notes and Limitations](#key-notes-and-limitations)
+
+---
+
+## Project Overview
+
+This project follows the **Medallion Architecture (Bronze, Silver, and Gold)** to process flight booking data cleanly and reliably. It is kept simple with **two main Python scripts**, **one Airflow DAG**, and **one GitHub Actions workflow**, without needing extra services like Flask, Docker, Cloud Run, or always-on Spark clusters.
+
+### Key Highlights
+- **Direct API Ingestion with Pagination and Retries:** Fetches `flight_booking.csv` directly from the `ShyamMadeshiya/ShyamMadeshiya` GitHub repository. It reads through paginated API responses, handles GitHub rate limits by waiting before trying again, and automatically retries temporary server or network errors.
+- **Incremental Loading Using Watermarks:** Tracks the last processed `change_id` and file version in BigQuery. If the source file has not changed since the previous run, the pipeline skips downloading it. When new rows are added, only the new records are saved to the Bronze layer.
+- **Data Cleaning and Error Handling:** Uses PySpark to safely convert data types, check every column against business rules, and move invalid rows into a separate rejected table so valid bookings are still processed.
+- **Deduplication and Safe BigQuery Loads:** Removes duplicate booking records, merges new and updated bookings into the Silver table, refreshes Gold summary tables, and updates the watermark inside a single BigQuery transaction.
+- **Audit Logging and Automated CI/CD:** Records row counts and run status for every execution and uses GitHub Actions to run automated tests and deploy updates to **DEV** and **PROD**.
+
+---
 
 ## Architecture
 
 ```text
-ShyamMadeshiya/ShyamMadeshiya / main / flight_booking.csv
-    |  GitHub REST API: paginated file commits, pinned CSV revision, retries
-    v
-api_ingestion.py -> GCS Bronze (one immutable CSV per run)
-    v
-Airflow GCSObjectExistenceSensor
-    v
-Dataproc Serverless: spark_transformation_job.py
-    |  Spark SQL -> data quality -> BigQuery staging
-    |  BigQuery SQL transaction -> Silver MERGE -> Gold refresh
-    +-> rejected records, audit and watermark
-    v
-BigQuery Gold views -> five analysis queries
++------------------------------------------------------------+
+|                       SOURCE SYSTEM                        |
+|        GitHub: ShyamMadeshiya/ShyamMadeshiya (main)        |
+|                  File: flight_booking.csv                  |
++------------------------------------------------------------+
+                              |
+       GitHub REST API (Pagination, Retries, Watermark)
+                              v
++------------------------------------------------------------+
+|                 INGESTION (Airflow Task 1)                 |
+|                      api_ingestion.py                      |
+|  - Checks the last watermark and file version in BigQuery  |
+|  - Skips download if the source file has not changed       |
+|  - Saves only new rows to GCS without overwriting old data |
++------------------------------------------------------------+
+                              |
+                              v
++------------------------------------------------------------+
+|                      GCS BRONZE LAYER                      |
+|      gs://<project>-<env>/source-<env>/run=<run_id>/       |
+|                     flight_booking.csv                     |
++------------------------------------------------------------+
+                              |
+           Airflow Task 2: GCSObjectExistenceSensor
+                              v
++------------------------------------------------------------+
+|       DATAPROC SERVERLESS - PYSPARK (Airflow Task 3)       |
+|                spark_transformation_job.py                 |
+|  1. Cleans text, converts data types, and validates rows   |
+|  2. Loads the current batch into BigQuery Staging          |
+|  3. Runs a single BigQuery transaction:                    |
+|     - Sends invalid rows to rejected_flight_data           |
+|     - Deduplicates and merges valid rows into Silver       |
+|     - Refreshes Gold tables (route and origin insights)    |
+|     - Updates the watermark and saves the run audit log    |
++------------------------------------------------------------+
+                              |
+                              v
++------------------------------------------------------------+
+|                 BIGQUERY VIEWS & ANALYTICS                 |
+|           vw_route_insights | vw_origin_insights           |
+|             5 Analytical Queries (queries.sql)             |
++------------------------------------------------------------+
 ```
 
-Airflow orchestrates the three tasks. GitHub Actions tests and deploys code; it does not process data. DEV runs manually; PROD schedules daily at 03:00 UTC (08:30 IST).
+- **Scheduling:** In **DEV**, the pipeline is triggered manually for testing. In **PROD**, it runs automatically every day at **03:00 UTC (08:30 IST)**.
+- **Deployment:** GitHub Actions runs tests on every pull request and push and automatically deploys code changes to Cloud Composer and GCS.
 
-## 1. Local setup and direct source preview
+---
 
-Python 3.11, Git, Google Cloud CLI (including bq), Bash/WSL. Extract the ZIP. From its root:
+## Tech Stack
+
+| Layer | Technology | Purpose |
+| :--- | :--- | :--- |
+| **Data Source** | GitHub REST API | Reads file history and downloads the source CSV |
+| **Raw Storage (Bronze)** | Google Cloud Storage (GCS) | Stores raw incremental CSV batches for each run |
+| **Data Processing** | Dataproc Serverless (PySpark) | Cleans data, checks quality rules, and loads staging |
+| **Data Warehouse** | Google BigQuery | Stores Staging, Silver, Gold, Rejected, Audit, and Views |
+| **Orchestration** | Cloud Composer 3 (Airflow 2.x) | Schedules, runs, and monitors the 3-task workflow |
+| **CI/CD** | GitHub Actions | Runs automated checks and deploys to DEV and PROD |
+| **Languages** | Python 3.11 and SQL | Ingestion, PySpark transformations, BigQuery SQL, and queries |
+
+---
+
+## Repository Structure
+
+> **Note:** This repository stores **pipeline code only**. The `flight_booking.csv` file is not stored here because the pipeline pulls it directly from the source GitHub repository during each run.
+
+```text
+Flight-Booking-Data-Engineering/
+├── .github/
+│   └── workflows/
+│       └── cicd.yaml                # GitHub Actions test and deploy workflow
+├── variables/
+│   ├── dev/
+│   │   └── variables.json           # DEV environment settings
+│   └── prod/
+│       └── variables.json           # PROD environment settings
+├── api_ingestion.py                 # GitHub API ingestion, retries, and tests
+├── spark_transformation_job.py      # PySpark cleaning and BigQuery MERGE job
+├── airflow_job.py                   # 3-task Airflow DAG
+├── queries.sql                      # 5 business analytical queries
+├── DATA_QUALITY.md                  # Data quality rules and run observations
+├── requirements.txt                 # Python packages required for the project
+├── .gitignore                       # Ignores virtual env, keys, and local CSVs
+└── README.md                        # Project documentation
+```
+
+---
+
+## How the Pipeline Works
+
+### 1. API Ingestion (`api_ingestion.py`)
+- Connects to `ShyamMadeshiya/ShyamMadeshiya` (`main` branch, `flight_booking.csv`) through the GitHub REST API.
+- Uses pagination to check the file's commit history until it finds the last processed version.
+- If the file version has not changed, it skips the CSV download completely.
+- If the file has changed, it downloads that exact version, validates all 17 columns (14 booking columns plus `booking_id`, `updated_at`, and `change_id`), filters rows where `change_id` is greater than the last watermark, and uploads them to a unique run folder in GCS Bronze.
+- Automatically retries up to 4 times with increasing wait times on rate limits (`429` or `403`), server errors (`500-599`), and network timeouts, while failing immediately on bad requests (`400`) or permission errors.
+- Also includes an optional release-batch mode (`source_tag`) for downloading incremental batch files if the source owner publishes them as GitHub release assets.
+
+### 2. Airflow Orchestration (`airflow_job.py`)
+- Defines the DAG `flight_booking_dataproc_bq_dag` with three sequential tasks:
+  1. **api_ingestion:** Runs the Python ingestion script and passes run details (file path, row count, and watermark values) to the next tasks using XCom.
+  2. **check_file_arrival:** Uses a GCS file sensor to confirm the raw CSV file has arrived before starting the Spark job.
+  3. **run_spark_job_on_dataproc_serverless:** Submits `spark_transformation_job.py` to Dataproc Serverless.
+- Configured with 2 task retries (2-minute gap) and a failure callback that marks the run as `FAILED` in BigQuery's `pipeline_run_log` table if any task breaks.
+
+### 3. Transformation and Loading (`spark_transformation_job.py`)
+- **PySpark Cleaning:** Reads the Bronze CSV, checks that the row count matches the ingestion count, saves the original record as a JSON string (`raw_payload`), safely converts number and timestamp columns, trims extra spaces, converts `route` to uppercase, fills blank `booking_origin` values with `Unknown`, and creates two helper columns (`is_weekend` and `lead_time_category`).
+- **Staging Load:** Writes the processed batch along with any rejection reason to `staging_flight_data`.
+- **BigQuery Transaction:** Runs all final updates together so nothing is left half-finished:
+  1. Checks that the watermark has not been changed by another run.
+  2. Moves invalid records into `rejected_flight_data` without creating duplicate entries.
+  3. Deduplicates valid records per `booking_id` using `ROW_NUMBER()` to keep the latest `change_id`.
+  4. Uses `MERGE` to insert new bookings and update existing ones in `transformed_flight_data`.
+  5. Refreshes `route_insights` and `origin_insights`, verifies that row counts match across Silver and Gold, updates `pipeline_watermark`, and logs the final counts in `pipeline_run_log`.
+
+---
+
+## Data Quality Checks
+
+| Rule | How It Is Handled |
+| :--- | :--- |
+| Missing `booking_id` or invalid `updated_at` | Rejected |
+| `change_id <= 0` or `num_passengers <= 0` | Rejected |
+| Negative `purchase_lead` or `length_of_stay` | Rejected |
+| `flight_hour` outside `0-23` or invalid `flight_day` (`Mon-Sun`) | Rejected |
+| `route` not matching 6 uppercase letters | Rejected |
+| Invalid `sales_channel` (`Internet`, `Mobile`) or `trip_type` (`RoundTrip`, `CircleTrip`, `OneWay`) | Rejected |
+| Invalid `flight_duration` (`<= 0`, `NaN`, or `Infinity`) | Rejected |
+| Flags (`booking_complete` or preference fields) not `0` or `1` | Rejected |
+| Missing or blank `booking_origin` | Replaced with `Unknown` |
+| Multiple valid rows for the same `booking_id` in one batch | Latest `change_id` kept, older versions counted as duplicates |
+| Corrupted CSV, missing history, or broken `change_id` sequence | Batch fails and watermark stays unchanged |
+
+If an incoming update for an existing booking fails validation, the previous valid record in Silver stays safe. Rejected records can be fixed later by adding a corrected row with a new `change_id`. Actual run findings are recorded in `DATA_QUALITY.md`.
+
+---
+
+## BigQuery Tables and Views
+
+All 7 tables and 2 views are created automatically inside `flight_data_dev` (DEV) or `flight_data_prod` (PROD):
+
+| Table or View | Layer | Description |
+| :--- | :--- | :--- |
+| `staging_flight_data` | Staging | Holds the current batch along with `raw_payload`, `rejection_reason`, and `run_id` |
+| `transformed_flight_data` | Silver | Stores one latest valid row per `booking_id`, clustered by `booking_id` |
+| `rejected_flight_data` | Rejected | Stores invalid rows with their original data and rejection reason |
+| `route_insights` | Gold | Route-level total bookings, completed bookings, conversion rate, average duration, and stay length |
+| `origin_insights` | Gold | Origin-level total bookings, completed bookings, conversion rate, and average purchase lead |
+| `pipeline_watermark` | Metadata | Stores the latest processed `change_id` and source file version |
+| `pipeline_run_log` | Audit | Stores status, start and end time, API pages, and inserted, updated, rejected, and duplicate counts |
+| `vw_route_insights` | View | Read-only reporting view on `route_insights` |
+| `vw_origin_insights` | View | Read-only reporting view on `origin_insights` |
+
+---
+
+## Environment Setup (DEV and PROD)
+
+The project uses separate GCP resources for **DEV** and **PROD** in the `us-central1` region so testing never affects production data.
+
+| Resource | DEV | PROD |
+| :--- | :--- | :--- |
+| **GCS Bucket** | `<project-id>-dev` | `<project-id>-prod` |
+| **BigQuery Dataset** | `flight_data_dev` | `flight_data_prod` |
+| **Cloud Composer** | `airflow-dev` | `airflow-prod` |
+| **Airflow Schedule** | Manual trigger | Daily at 03:00 UTC (08:30 IST) |
+| **Git Branch** | `dev` | `main` |
+
+### High-Level Deployment Flow
+1. Create the GCS bucket, BigQuery dataset, Cloud Composer 3 environment, and required service accounts in GCP.
+2. Update the GCP project ID and resource names inside `variables/dev/variables.json` (and `variables/prod/variables.json` for PROD), keeping `source_repo` set to `ShyamMadeshiya/ShyamMadeshiya`.
+3. Upload `spark_transformation_job.py` to the GCS bucket, import the JSON variables into Airflow, and place `api_ingestion.py` and `airflow_job.py` in the Composer `dags/` folder (handled automatically once CI/CD is enabled).
+4. Unpause `flight_booking_dataproc_bq_dag` in the Airflow UI and trigger the first run.
+
+---
+
+## How to Run Locally
+
+Make sure you have **Python 3.11+** and **Git** installed, then run the offline self-tests and live source preview from the project folder:
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
 pip install -r requirements.txt
 python api_ingestion.py --self-test
 python api_ingestion.py --preview
 ```
 
-Windows PowerShell activation: `.venv\Scripts\Activate.ps1`.
+- `--self-test` runs 8 offline checks covering pagination, retry behavior on `429`/`503` errors, incremental filtering, no-change skips, and safety checks without needing a GCP account.
+- `--preview` checks the live GitHub source and prints the number of pages, incremental rows, and latest commit version. If the source repo is private or rate-limited, set a read-only `GITHUB_TOKEN` environment variable.
 
-**Do not copy any CSV into this repository.** There is no demo CSV and no source data upload step. The default source is already configured as `ShyamMadeshiya/ShyamMadeshiya`, branch `main`, path `flight_booking.csv` (https://github.com/ShyamMadeshiya/ShyamMadeshiya/blame/main/flight_booking.csv). Both environments use this source by default. The API uses `GET /repos/ShyamMadeshiya/ShyamMadeshiya/commits?sha=main&path=flight_booking.csv&per_page=2` and follows `Link: rel="next"`. It fetches the latest CSV revision from `GET /repos/ShyamMadeshiya/ShyamMadeshiya/contents/flight_booking.csv?ref=<commit SHA>` with the raw media type. No Flask, Docker, Cloud Run or separate releases are required for this default mode.
+---
 
-The original URL could not be opened in the build environment; live access, actual header and record count are unverified. Run preview first. If the source is private, obtain authorized read-only access and set a fine-grained token with Contents read permission as the local `GITHUB_TOKEN` environment variable. In Composer use the secret-backed Airflow Variable `github_source_token` (set via UI; never commit it), or runtime `GITHUB_TOKEN`. Do not print tokens. If the exact repository/file path is unavailable, resolve access with its owner; do not substitute data silently.
+## Pipeline Validation
 
-Input contract: 14 flight fields plus `booking_id`, `updated_at`, `change_id` (17 columns), stable booking IDs, contiguous positive change IDs beginning at 1, and append-only source history. Check actual header if validation fails; do not renumber existing records. Snapshot contents are read in memory, sorted by change ID, and filtered to changes greater than the last successful watermark. Old changes must not be modified in place. A changed commit with no new change IDs fails instead of silently dropping edits. If an old row is edited while new rows are appended, this simple watermark strategy cannot detect that edit. Source deletes are not implemented.
+### Expected 3-Run Test Results
+Assuming an initial source file with `50,000` valid unique bookings (`change_id` `1` to `50000`), followed by 3 new rows (`50001` updating an existing booking, `50002` adding a new booking, and `50003` invalid with `num_passengers = -5`), and then a third rerun with no changes:
 
-Preview prints `Pages`, `incremental_rows`, `upper`, `revision`. To verify a no-change preview, use the actual upper and SHA returned by the first preview:
+| Metric | Run 1: Initial Load | Run 2: Incremental (+3) | Run 3: No-Change Rerun |
+| :--- | :---: | :---: | :---: |
+| **Fetched Changes** | 50,000 | 3 | 0 (download skipped) |
+| **Inserted** | 50,000 | 1 | 0 |
+| **Updated** | 0 | 1 | 0 |
+| **Rejected** | 0 | 1 | 0 |
+| **Silver Total** | 50,000 | 50,001 | 50,001 |
+| **Watermark (`last_change_id`)** | 50,000 | 50,003 | 50,003 |
 
-```bash
-python api_ingestion.py --preview --after 50000 --revision YOUR_ACTUAL_COMMIT_SHA
-```
+### What to Verify in BigQuery After Running
+- **Run Audit Log:** `pipeline_run_log` shows `SUCCESS` along with matching row counts.
+- **Watermark:** `pipeline_watermark` reflects the newest `change_id` and file version.
+- **No Duplicates:** `transformed_flight_data` has zero duplicate `booking_id` rows.
+- **Rejected Records:** `rejected_flight_data` captures invalid rows with clear rejection reasons.
+- **Count Match:** Total rows in Silver match the sum of `total_bookings` in both `route_insights` and `origin_insights`.
 
-Replace 50000 with your actual upper value. Commit history pagination is **metadata pagination**, not booking-row pagination. It stops once the previous processed revision is found (first run lists the file history). If the revision is unchanged, no CSV download occurs. On a new revision, GitHub sends the complete snapshot; only new change IDs are written to Bronze and processed. This is incremental pipeline loading, not full source-side incremental network transfer. The live API may have only one page if the file has at most two commits.
+---
 
-## 2. New GitHub repository for CODE only
+## Analytical Queries
 
-Create an EMPTY repository `Flight-Booking-Data-Engineering` (no autogenerated README). From the extracted directory:
+Five ready-to-use business queries are included in `queries.sql` (change `flight_data_dev` to `flight_data_prod` when running in PROD):
 
-```bash
-git init -b main
-git add .
-git diff --cached --name-only
-git commit -m 'Initialize flight booking pipeline'
-git remote add origin https://github.com/YOUR_USERNAME/Flight-Booking-Data-Engineering.git
-git push -u origin main
-git switch -c dev
-git push -u origin dev
-```
+1. **Top 10 Routes:** Ranks the top 10 routes by completed bookings from `route_insights`.
+2. **Origin Insights:** Shows total bookings and conversion rates for each `booking_origin` from `origin_insights`.
+3. **Weekend vs. Weekday Bookings:** Compares booking attempts and conversion percentages between weekend and weekday flights.
+4. **Lead-Time Analysis:** Groups booking attempts and completed bookings into `Last-Minute`, `Short-Term`, and `Long-Term` categories.
+5. **Duration and Stay Trends:** Displays average flight duration and average length of stay for the busiest routes.
 
-CI runs automatically. Cloud deployment is disabled until repository-level Actions variable `DEPLOY_ENABLED` is set to `true`. The new code repo is NOT the source repo. Leave `source_repo` pointing at Shyam's repo in both configs.
+---
 
-## 3. GCP infrastructure — DEV first
+## CI/CD Automation
 
-Create a NEW GCP project in Console. Enable billing and budget alerts (alerts do not cap cost). Composer and Serverless Spark are billable; delete idle environments after the demo. Use `us-central1` for bucket, dataset, subnet and Composer. Below commands use Bash/Cloud Shell with gcloud authenticated; do not target the original project.
+CI/CD is set up in `.github/workflows/cicd.yaml` using two jobs:
 
-```bash
-gcloud auth login
-export P=YOUR_NEW_PROJECT_ID
-export R=us-central1
-export E=dev
-export B=$P-$E
-export D=flight_data_$E
-export C=flight-composer-$E@$P.iam.gserviceaccount.com
-export S=flight-dataproc-$E@$P.iam.gserviceaccount.com
-export G=flight-github-$E@$P.iam.gserviceaccount.com
-gcloud config set project "$P"
-gcloud services enable compute.googleapis.com storage.googleapis.com bigquery.googleapis.com bigquerystorage.googleapis.com dataproc.googleapis.com composer.googleapis.com iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com logging.googleapis.com monitoring.googleapis.com artifactregistry.googleapis.com
-gcloud storage buckets create gs://$B --location=$R --uniform-bucket-level-access --public-access-prevention
-bq --location=$R mk --dataset $P:$D
-for name in flight-composer-$E flight-dataproc-$E flight-github-$E; do
-  gcloud iam service-accounts create "$name"
-done
-```
+- **Test Job (Runs on every push and pull request to `dev` and `main`):**
+  - Installs Python 3.11 and project dependencies.
+  - Checks Python syntax for all three scripts.
+  - Runs the 8 offline ingestion tests and validates both `dev` and `prod` JSON config files.
+- **Deploy Job (Runs on push to `dev` or `main` when `DEPLOY_ENABLED` is `true`):**
+  - Connects to GCP using GitHub environment credentials.
+  - Uploads the Spark job to GCS, imports the latest Airflow Variables, and deploys the ingestion script and DAG to the matching Cloud Composer environment (`airflow-dev` or `airflow-prod`).
+- **Release Flow:** New changes are developed and tested on the `dev` branch, then merged into `main` through a Pull Request to deploy to **PROD**.
 
-Runtime IAM (run as authorized project admin):
+---
 
-```bash
-for role in roles/composer.worker roles/dataproc.editor roles/bigquery.jobUser; do
-  gcloud projects add-iam-policy-binding "$P" --member=serviceAccount:$C --role="$role"
-done
-for role in roles/dataproc.worker roles/bigquery.jobUser; do
-  gcloud projects add-iam-policy-binding "$P" --member=serviceAccount:$S --role="$role"
-done
-gcloud iam service-accounts add-iam-policy-binding "$S" --member=serviceAccount:$C --role=roles/iam.serviceAccountUser
-gcloud storage buckets add-iam-policy-binding gs://$B --member=serviceAccount:$C --role=roles/storage.objectUser
-gcloud storage buckets add-iam-policy-binding gs://$B --member=serviceAccount:$S --role=roles/storage.objectViewer
-gcloud storage buckets add-iam-policy-binding gs://$B --member=serviceAccount:$G --role=roles/storage.objectUser
-```
+## Key Notes and Limitations
 
-In BigQuery Console -> dataset -> Sharing -> Permissions, grant C and S `BigQuery Data Editor` on this dataset only (C creates audit/watermark; S writes staging and publishes). Dataproc may also require access to its managed staging bucket and network; inspect actual runtime errors and grant targeted permissions. Do not grant blanket Owner. In VPC -> subnets verify default in us-central1, private Google access enabled, and internal Spark traffic permitted. If absent, create/configure a suitable subnet and change JSON URI. Composer must have outbound HTTPS to github.com/api.github.com and GitHub's asset download hosts; configure internet/NAT if using private networking.
-
-Create Managed Airflow (Composer 3) in Console: name `airflow-dev`, region us-central1, Small, a supported Airflow 2.x image, service account C. Creator requires act-as on C and appropriate Composer permissions. Verify the service agent requirements in https://cloud.google.com/composer/docs/composer-3/create-environments . Wait for Running. Confirm `requests`, `google-cloud-storage`, `google-cloud-bigquery` and Google Airflow provider are installed. Runtime 2.3 for Serverless Spark includes BigQuery client; verify connector and IAM. No permanent Spark cluster is needed.
-
-## 4. Configure and deploy manually
-
-Edit `variables/dev/variables.json`: replace project ID, bucket, Dataproc identity and subnetwork. Keep `source_repo` = `ShyamMadeshiya/ShyamMadeshiya`, `source_ref` = `main`, `source_tag` = empty for direct mode. If the source owner provides a separate DEV branch in their repo, set source_ref to that branch before the first DEV run. Do not switch the source for an existing checkpoint. For this package tables all use the same names in separate datasets. Config values are not secrets.
-
-From repository root (same Bash variables as above):
-
-```bash
-gcloud storage cp spark_transformation_job.py gs://$B/spark-job-$E/spark_transformation_job.py
-DAG_PREFIX=$(gcloud composer environments describe airflow-$E --location=$R --format='value(config.dagGcsPrefix)')
-DAG_PREFIX=${DAG_PREFIX%/}
-BASE=${DAG_PREFIX%/dags}
-gcloud storage cp variables/$E/variables.json "$BASE/data/$E/flight-variables.json"
-gcloud composer environments run airflow-$E --location=$R variables import -- /home/airflow/gcs/data/$E/flight-variables.json
-gcloud storage cp api_ingestion.py "$DAG_PREFIX/api_ingestion.py"
-gcloud storage cp airflow_job.py "$DAG_PREFIX/airflow_job.py"
-```
-
-Airflow UI: check for import errors, unpause `flight_booking_dataproc_bq_dag`, trigger. The scripts create all seven BigQuery tables and two views automatically; dataset must exist. Run IDs prevent raw overwrite; staging may be overwritten only for current batch. Do not manually run simultaneous batches against the same dataset. Wait for active DAG runs to finish before deployments.
-
-## 5. Validate initial, incremental, no-change runs
-
-1. Trigger the first DEV run. Check GCS `source-dev/run=<hash>/flight_booking.csv`, Dataproc logs and BigQuery tables. Note the actual watermark and source revision. Initial accepted count depends on data quality and superseded versions.
-2. Trigger again without source changes. The GitHub commit listing still runs but the CSV transfer is skipped. The new Bronze object has only a header; no Silver insert/update occurs.
-3. For a real incremental demonstration, the source repository owner must append and commit new rows to the source CSV (prefer an authorized source DEV branch selected before the initial run; never change someone else's repo without authorization). In that branch, append three complete 17-field rows, copying business fields from a known valid booking: (a) same booking ID, changed completion status, new change ID N+1; (b) a new unique booking ID, change ID N+2; (c) another new unique booking ID with `num_passengers=-5`, change ID N+3. Set a valid UTC `updated_at` for each. Preserve the original rows and IDs. N is the actual maximum change ID. Commit the source update in the source repo; do not add any CSV to the new pipeline repo. If the source is not writable, ask its owner for this test; a static file cannot produce genuine incremental records by itself.
-4. Trigger again: expected fetched 3, inserted 1, updated 1, rejected 1, assuming the first chosen booking was already valid in Silver. The changed source snapshot is downloaded, filtered in memory, and only these 3 rows are written to Bronze. Trigger once more without changes: expected fetched 0, inserted 0, updated 0, no source CSV transfer.
-
-```sql
-SELECT * FROM flight_data_dev.pipeline_run_log ORDER BY started_at DESC;
-SELECT * FROM flight_data_dev.pipeline_watermark;
-SELECT booking_id, COUNT(*) AS copies FROM flight_data_dev.transformed_flight_data GROUP BY booking_id HAVING COUNT(*)>1;
-SELECT rejection_reason, COUNT(*) AS n FROM flight_data_dev.rejected_flight_data GROUP BY rejection_reason;
-SELECT (SELECT COUNT(*) FROM flight_data_dev.transformed_flight_data) AS silver_count,
-       (SELECT COALESCE(SUM(total_bookings),0) FROM flight_data_dev.route_insights) AS route_count,
-       (SELECT COALESCE(SUM(total_bookings),0) FROM flight_data_dev.origin_insights) AS origin_count;
-```
-
-Expected duplicate query: zero rows. All three counts equal. Watermark and source revision advance only after successful transaction including quarantined changes; fix a rejected row by appending a new version. Test failure in DEV by setting an incorrect source ref (restore afterward); watermark must stay unchanged. Airflow logs provide fallback if audit unavailable. `--self-test` uses in-memory mocked responses for real pagination code and 429/503 retries, not live rate-limit evidence. Do not abuse GitHub by flooding it with requests.
-
-### Optional: true incremental file transfer with source-owned release batches
-
-Only if evaluator requires network-level incremental source downloads: the source owner can publish contiguous, append-only CSV assets in a mutable release **in ShyamMadeshiya/ShyamMadeshiya**, not in the pipeline repository. For a 50,000-row seed, use files named `flight_00000001_00010000.csv`, `flight_00010001_00020000.csv`, etc. Each contains the original 17-column header and the indicated change ID range. Append new files for changes; never replace or delete old files. Set `source_tag` in the environment JSON to the actual release tag (for example `flight-data-dev` if the owner created that tag) and use a fresh dataset/checkpoint. The same ingestion code uses `/releases/{id}/assets?per_page=2`, follows the next link and downloads only assets beyond the watermark. The default direct mode requires NONE of this. Preview optional mode with `python api_ingestion.py --preview --tag YOUR_SOURCE_RELEASE_TAG`. Do not enable it unless those assets exist and you have authorized access. The repository contains no CSV files in either mode. Do not switch modes using an established checkpoint. This is file-level pagination, not row-level pagination. See https://docs.github.com/en/rest/releases/assets .
-
-## 6. GitHub CI/CD
-
-Grant G the deployment permissions: `roles/composer.environmentAndStorageObjectAdmin` (or equivalent Composer describe and execute Airflow command plus storage access) on the new project; object write permissions on the correct data and Composer buckets. Deploy account doesn't need BigQuery or Dataproc job execution permissions directly. This role can be powerful in a shared project; use separate projects or narrower custom IAM for stronger isolation.
-
-GitHub Settings -> Environments -> `dev` and `prod`; restrict branches dev/main and enable PROD approval where available. For each environment choose one authentication method:
-
-- Recommended: Workload Identity Federation following https://github.com/google-github-actions/auth#preferred-direct-workload-identity-federation . Use a pool/provider restricted to this repository and environment/branch; bind the intended principal to G with `roles/iam.workloadIdentityUser`. Set environment variables `WIF_PROVIDER` (full provider resource path) and `DEPLOY_SERVICE_ACCOUNT` (G email). Configure deployment roles on G.
-- If your organization allows service account JSON keys: create a key for G, put its contents into the environment secret `GCP_SA_KEY`, leave WIF_PROVIDER unset. Never commit the key, revoke it after the demo. If key creation is blocked, use WIF.
-
-Commit DEV config; after resources, source and credentials are ready, create repository-level Actions variable `DEPLOY_ENABLED=true`. Push dev or manually run the workflow on dev. PRs only test. Main pushes deploy PROD when enabled. Pause DAG during code deploys and unpause after verification. For initial setup keep main deployment disabled by avoiding main pushes until PROD is ready.
-
-## 7. PROD
-
-Repeat section 3 with E=prod and corresponding P/R/B/D/C/S/G values (same new project or a distinct project), create `airflow-prod`, dataset `flight_data_prod`, configure `variables/prod/variables.json`, keep the original source repo and main branch (no source upload for direct mode), set prod GitHub Environment credentials. Commit changes on dev. Open pull request base main, compare dev; merge after CI passes. Confirm deployment and first manual PROD run, then leave daily schedule enabled if budget permits.
-
-## 8. Tables, deliverables and limitations
-
-GitHub API references: https://docs.github.com/en/rest/commits/commits ; https://docs.github.com/en/rest/repos/contents ; https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api ; https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api .
-
-- Bronze: GCS CSV; grain one source change per row.
-- Staging: current run, one source change per row (includes invalid records).
-- Silver `transformed_flight_data`: one latest valid row per booking ID.
-- Gold `route_insights`: one row per route; `origin_insights`: one row per origin.
-- `rejected_flight_data`: one distinct invalid source payload/reason. `pipeline_watermark`: one checkpoint per environment. `pipeline_run_log`: one audit record per run. `vw_route_insights`, `vw_origin_insights`: read-only views of Gold.
-
-Run `queries.sql` separately for the five assignment analyses. Fill DATA_QUALITY.md with measured counts. Capture Airflow successful graph, API pages/row count logs, GCS raw, Spark job, Silver/Gold/views, rejected data, watermark, three-run audit and CI/CD screenshots; add screenshots after real runs, not fabricated ones.
-
-GitHub is a file-based source, not a live airline feed. Direct mode paginates file commit metadata; changed snapshots transfer the full CSV, unchanged revisions transfer no CSV. Optional source-owned release mode paginates assets and downloads new batches only. Neither API paginates booking rows. No source deletes or in-place updates to historical change IDs. Full Gold refresh is intentional; persistent Silver and raw are not overwritten. Source history must remain append-only. In-memory collection is suitable for this small dataset. Cloud integration, SQL, provider versions, source access and costs must be verified in your account. Give credit to the original project/dataset; verify permissions before publishing.
+- **File-Based API Source:** Since GitHub stores the dataset as a CSV file rather than a live database, pagination works on the file's commit history rather than individual rows. If the file changes, only new `change_id` rows are written to Bronze. If the file does not change, no download happens.
+- **Append-Only History:** The pipeline expects new rows to be added at the end of the source CSV with sequential `change_id` values starting from `1`. Deleting records or editing old rows in place is not supported.
+- **GCP Cost Reminder:** Cloud Composer 3 and Dataproc Serverless are paid GCP services. Pause DAGs and delete unused environments after testing to avoid extra billing.
