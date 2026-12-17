@@ -1,0 +1,13 @@
+{
+  "env": "prod",
+  "gcs_bucket": "YOUR_PROJECT_ID-prod",
+  "bq_project": "YOUR_PROJECT_ID",
+  "bq_dataset": "flight_data_prod",
+  "bq_location": "us-central1",
+  "source_repo": "ShyamMadeshiya/ShyamMadeshiya",
+  "dataproc_service_account": "flight-dataproc-prod@YOUR_PROJECT_ID.iam.gserviceaccount.com",
+  "subnetwork_uri": "projects/YOUR_PROJECT_ID/regions/us-central1/subnetworks/default",
+  "dataproc_runtime": "2.3",
+  "source_ref": "main",
+  "source_tag": ""
+}
